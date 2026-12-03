@@ -247,11 +247,19 @@ def live_panel():
     st.subheader("Incident history")
     only_threats = st.checkbox("Show threats only", key="only_threats")
     shown = [r for r in incidents if r.get("risk_level") == "high"] if only_threats else incidents
+    st.caption("Each row is one detected incident. Pick one below the table to see why it was flagged.")
+    def serious(r):
+        return {"high": "\U0001F534 Threat", "medium": "\U0001F7E0 Suspicious"}.get(r.get("risk_level"), "\U0001F7E2 " + str(r.get("result") or "Safe"))
+    def what_happened(r):
+        files, procs = int(r.get("files_quarantined") or 0), int(r.get("processes_stopped") or 0)
+        if files or procs:
+            return f"Stopped {procs} program(s) and moved {files} file(s) to quarantine"
+        return "Warning only: nothing was changed"
     st.dataframe(pd.DataFrame([{
-        "Time": r.get("happened_at"), "Agent": r.get("agent_id"), "Result": r.get("result"),
-        "Confidence": percent(r.get("confidence")), "Events": r.get("events_in_window"),
-        "Files quarantined": r.get("files_quarantined"), "Processes stopped": r.get("processes_stopped"),
-        "Review": REVIEW_TEXT.get(r.get("review"), "Not reviewed"),
+        "When": r.get("happened_at"), "Computer": r.get("agent_id"), "How serious": serious(r),
+        "How sure": percent(r.get("confidence")), "File changes": r.get("events_in_window"),
+        "What the system did": what_happened(r),
+        "Checked by a person?": REVIEW_TEXT.get(r.get("review"), "Not reviewed"),
     } for r in shown]), hide_index=True)
 
     export_rows = []
