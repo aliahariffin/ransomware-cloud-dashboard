@@ -46,6 +46,17 @@ FEATURE_TEXT = {
     "mean_size_kb": "Average file size (KB)",
 }
 REVIEW_TEXT = {"": "Not reviewed", None: "Not reviewed", "false_alarm": "False alarm", "confirmed": "Confirmed"}
+REASON_PHRASE = {
+    "created_count": "many new files being created", "modified_count": "many files being modified",
+    "moved_count": "many files being renamed or moved", "deleted_count": "files being deleted",
+    "unique_files_touched": "many different files being touched",
+    "extension_change_count": "file endings being changed",
+    "unique_extensions": "many different kinds of files being used",
+    "events_per_second": "very fast file activity",
+    "mean_entropy": "file contents that look random, like encrypted files",
+    "high_entropy_fraction": "a high share of random-looking files",
+    "mean_size_kb": "the average file size",
+}
 
 
 # ------------------------------------------------------------------ settings and safety
@@ -160,6 +171,7 @@ def draw_reasons(reasons):
     if not reasons:
         st.write("No explanation is available for this incident.")
         return
+    st.caption("The longer the bar, the stronger that reason was in the model's decision.")
     top = sorted(reasons, key=lambda r: -abs(float(r.get("shap") or 0)))[:6]
     chart = pd.DataFrame({"Effect on the decision": [float(r.get("shap") or 0) for r in top]},
                          index=[SHORT_NAMES.get(r.get("feature"), r.get("feature")) for r in top])
@@ -171,6 +183,44 @@ def draw_reasons(reasons):
                  f"{float(r.get('value') or 0):.2f} pushed the decision {direction} ({shap_value:+.2f})")
     st.caption("Positive = toward 'malicious', negative = toward 'benign'. This shows what the model used; "
                "it does not prove what is true. Some patterns come from how the simulator behaves.")
+
+
+def sentence(incident):
+    """One plain sentence: what the model noticed and what the system did."""
+    ranked = sorted((r for r in (incident.get("reasons") or []) if float(r.get("shap") or 0) > 0),
+                    key=lambda r: -float(r.get("shap") or 0))[:2]
+    phrases = [REASON_PHRASE.get(r.get("feature"), str(r.get("feature"))) for r in ranked]
+    noticed = ("The model noticed " + " and ".join(phrases) + ".") if phrases else "No explanation is available."
+    files = int(incident.get("files_quarantined") or 0)
+    stopped = int(incident.get("processes_stopped") or 0)
+    if files or stopped:
+        did = f"The system stopped {stopped} program(s) and moved {files} file(s) to quarantine."
+    elif incident.get("risk_level") == "high":
+        did = "No automatic action was recorded."
+    else:
+        did = "This was a warning only, so nothing was changed."
+    return f"{noticed} {did}"
+
+
+def seconds_since(value, now):
+    seen = pd.to_datetime(value, utc=True, errors="coerce")
+    return (now - seen).total_seconds() if pd.notna(seen) else None
+
+
+def status_banner(incidents, any_agent_online):
+    """The first thing a visitor sees: does anything need attention?"""
+    if not incidents:
+        if any_agent_online:
+            st.success("🟢 Protected: the agent is running and has reported no incidents.")
+        return
+    latest = incidents[0]
+    when = latest.get("happened_at", "")
+    if latest.get("risk_level") == "high":
+        st.error(f"🔴 Threat detected ({when}). {sentence(latest)}")
+    elif latest.get("risk_level") == "medium":
+        st.warning(f"🟠 Warning ({when}). {sentence(latest)}")
+    else:
+        st.success(f"🟢 The latest result is safe ({when}).")
 
 
 # ------------------------------------------------------------------ the page
@@ -192,6 +242,16 @@ if not valid_url(url):
     st.stop()
 
 
+with st.expander("How to read this page", expanded=True):
+    st.markdown(
+        "- **Top banner:** tells you if anything needs attention. 🟢 safe, 🟠 warning only (nothing was changed), "
+        "🔴 threat (the system stopped the program and moved the files to a safe folder).\n"
+        "- **Protected computers:** is the agent online and running?\n"
+        "- **Latest alert:** the newest incident in one sentence, with the reasons behind it.\n"
+        "- **Incident history:** every incident in a table. Choose one under the table to see the details.\n"
+        "- This page is **read-only**: it only shows what the agent reported.")
+
+
 @st.fragment(run_every=REFRESH_SECONDS)
 def live_panel():
     try:
@@ -202,30 +262,34 @@ def live_panel():
         st.error(str(problem))
         return
 
+    now = pd.Timestamp.now(tz="UTC")
+    ages = [seconds_since(agent.get("last_seen"), now) for agent in agents]
+    status_banner(incidents, any(age is not None and age <= ONLINE_SECONDS for age in ages))
+
     # ---- agents
     st.subheader("Protected computers")
     if not agents:
-        st.info("No agent has reported yet. Start the agent on the protected computer.")
-    now = pd.Timestamp.now(tz="UTC")
-    for agent in agents:
-        seen = pd.to_datetime(agent.get("last_seen"), utc=True, errors="coerce")
-        age = (now - seen).total_seconds() if pd.notna(seen) else None
+        st.info("No agent has reported yet. Start the agent on the protected computer "
+                "(python -m agent.run_agent).")
+    for agent, age in zip(agents, ages):
         name = agent.get("agent_id", "?")
         if age is not None and age <= ONLINE_SECONDS:
             st.success(f"🟢 Agent '{name}' is ONLINE (last seen {ago(age)})")
         else:
             st.warning(f"⚪ Agent '{name}' is OFFLINE (last seen {ago(age) if age is not None else 'unknown'})")
-        st.caption(f"Protection: {'ON' if agent.get('protection_on') else 'OFF'}  |  periods analysed: "
+        st.caption(f"Protection: {'ON' if agent.get('protection_on') else 'OFF'}  |  checks done (1 second each): "
                    f"{agent.get('windows_analysed', 0)}  |  last result: {agent.get('last_result', '-')}  |  "
                    f"automatic actions: {agent.get('automatic_actions', 0)}  |  {agent.get('software', '')}")
 
     # ---- summary
     col1, col2, col3, col4, col5 = st.columns(5)
-    col1.metric("Incidents", len(incidents))
-    col2.metric("Threats", sum(r.get("risk_level") == "high" for r in incidents))
-    col3.metric("Suspicious", sum(r.get("risk_level") == "medium" for r in incidents))
-    col4.metric("Marked false alarm", sum(r.get("review") == "false_alarm" for r in incidents))
-    col5.metric("Files quarantined", sum(int(r.get("files_quarantined") or 0) for r in incidents))
+    col1.metric("Incidents found", len(incidents))
+    col2.metric("Serious threats", sum(r.get("risk_level") == "high" for r in incidents))
+    col3.metric("Warnings only", sum(r.get("risk_level") == "medium" for r in incidents))
+    col4.metric("Marked as false alarm", sum(r.get("review") == "false_alarm" for r in incidents))
+    col5.metric("Files made safe", sum(int(r.get("files_quarantined") or 0) for r in incidents))
+    st.caption("A warning only (Suspicious) raises an alert but changes nothing. A serious threat makes the "
+               "system stop the program and move the files to quarantine, where they are kept, not deleted.")
     if len(incidents) >= MAX_INCIDENTS:
         st.caption(f"Showing the newest {MAX_INCIDENTS} incidents.")
 
@@ -236,16 +300,17 @@ def live_panel():
     # ---- latest alert
     latest = incidents[0]
     st.subheader("Latest alert")
+    st.write(sentence(latest))
     col1, col2, col3 = st.columns(3)
     col1.metric("Latest result", latest.get("result", "-"))
-    col2.metric("Latest confidence", percent(latest.get("confidence")))
-    col3.metric("Latest events", latest.get("events_in_window", "-"))
-    st.caption(f"{latest.get('happened_at', '')}  |  agent {latest.get('agent_id', '')}")
+    col2.metric("How sure it is", percent(latest.get("confidence")))
+    col3.metric("File changes that second", latest.get("events_in_window", "-"))
+    st.caption(f"{latest.get('happened_at', '')}  |  computer {latest.get('agent_id', '')}")
     draw_reasons(latest.get("reasons"))
 
     # ---- incident list
     st.subheader("Incident history")
-    only_threats = st.checkbox("Show threats only", key="only_threats")
+    only_threats = st.checkbox("Show serious threats only", key="only_threats")
     shown = [r for r in incidents if r.get("risk_level") == "high"] if only_threats else incidents
     st.caption("Each row is one detected incident. Pick one below the table to see why it was flagged.")
     def serious(r):
@@ -286,11 +351,12 @@ def live_panel():
                               f"({percent(by_key[k].get('confidence'))})   {by_key[k].get('agent_id')}")
     incident = by_key[chosen]
     st.subheader(f"Incident {chosen}")
+    st.write(sentence(incident))
     col1, col2, col3, col4 = st.columns(4)
     col1.metric("Result", incident.get("result", "-"))
-    col2.metric("Confidence", percent(incident.get("confidence")))
-    col3.metric("Events in the period", incident.get("events_in_window", "-"))
-    col4.metric("Review", REVIEW_TEXT.get(incident.get("review"), "Not reviewed"))
+    col2.metric("How sure it is", percent(incident.get("confidence")))
+    col3.metric("File changes that second", incident.get("events_in_window", "-"))
+    col4.metric("Checked by a person?", REVIEW_TEXT.get(incident.get("review"), "Not reviewed"))
 
     st.markdown("**Why was it flagged?**")
     draw_reasons(incident.get("reasons"))
@@ -306,7 +372,7 @@ def live_panel():
 
     features = incident.get("features") or {}
     if features:
-        st.markdown("**The 11 measurements behind the decision**")
+        st.markdown("**The 11 measurements behind the decision** (the numbers the model looked at)")
         st.dataframe(pd.DataFrame([{"Measurement": FEATURE_TEXT.get(k, k), "Value": round(float(v), 4)}
                                    for k, v in features.items()]), hide_index=True)
 
