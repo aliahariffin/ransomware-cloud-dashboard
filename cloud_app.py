@@ -14,14 +14,177 @@ import threading
 import time
 from datetime import datetime, timezone
 from io import BytesIO
-from urllib.parse import urlparse
+from html import escape as esc
+from urllib.parse import quote, urlparse
 from xml.sax.saxutils import escape
 
 import pandas as pd
 import requests
 import streamlit as st
 
-st.set_page_config(page_title="Ransomware Detection - Online dashboard", page_icon="🛡️", layout="wide")
+st.set_page_config(page_title="Ransomware Detection - Online dashboard", layout="wide")
+
+# ---- the look (also used by the local dashboard)
+ICON_PATHS = {
+    "activity": '<polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/>',
+    "list": '<line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/>',
+    "file": '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/>',
+    "flask": '<path d="M9 2h6M10 2v6L4 20a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1L14 8V2"/>',
+    "sliders": '<line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/>',
+    "help": '<circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/>',
+    "home": '<path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/>',
+    "search": '<circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>',
+}
+
+CSS = """
+<style>
+[data-testid="stSidebar"] { background: #0f1b2d; }
+[data-testid="stSidebar"] * { color: #c9d4e5; }
+[data-testid="stSidebar"] h1, [data-testid="stSidebar"] h2, [data-testid="stSidebar"] h3 { color: #ffffff; }
+[data-testid="stSidebar"] [class*="st-key-nav_"] button {
+    width: 100%; justify-content: flex-start; gap: 10px; background: transparent; border: none;
+    border-left: 3px solid transparent; border-radius: 8px; color: #c9d4e5; padding: 9px 12px; box-shadow: none; }
+[data-testid="stSidebar"] [class*="st-key-nav_"] button p { color: #c9d4e5; font-weight: 400; text-align: left; }
+[data-testid="stSidebar"] [class*="st-key-nav_"] button > div { flex: 1; width: auto; display: flex; justify-content: flex-start; text-align: left; }
+[data-testid="stSidebar"] [class*="st-key-nav_"] button [data-testid="stMarkdownContainer"] { flex: 1; text-align: left; }
+[data-testid="stHeading"] h1 { font-size: 1.9rem; font-weight: 700; color: #0f1b2d; }
+[data-testid="stHeading"] h2, [data-testid="stHeading"] h3 {
+    font-size: 1.1rem; font-weight: 600; color: #0f1b2d; margin-top: 1.4rem; padding-bottom: 6px;
+    border-bottom: 1px solid #e1e8f2; }
+.rds-table tr:nth-child(even) td { background: #fafbfd; }
+.rds-table tr:hover td { background: #f3f6fb; }
+.rds-wrap { border: 1px solid #e1e8f2; border-radius: 10px; overflow-x: auto; margin: 6px 0 14px; }
+.rds-wrap .rds-table { border: none; }
+[data-testid="stSidebar"] [class*="st-key-nav_"] button::before {
+    content: ""; width: 17px; height: 17px; flex-shrink: 0; background-repeat: no-repeat;
+    background-size: 17px 17px; background-position: center; }
+[data-testid="stSidebar"] [class*="st-key-nav_"] button:hover { background: #172641; }
+[data-testid="stSidebar"] [class*="st-key-nav_"] button[kind="primary"],
+[data-testid="stSidebar"] [class*="st-key-nav_"] button[data-testid="stBaseButton-primary"] {
+    background: #1b2c47; border-left: 3px solid #5fb3ff; }
+[data-testid="stSidebar"] [class*="st-key-nav_"] button[kind="primary"] p,
+[data-testid="stSidebar"] [class*="st-key-nav_"] button[data-testid="stBaseButton-primary"] p {
+    color: #ffffff; font-weight: 600; }
+[data-testid="stAppDeployButton"], .stDeployButton { display: none; }
+[data-testid="stSidebar"] hr { border-color: #243653; }
+[data-testid="stMetric"] { background: #f3f6fb; border: 1px solid #e1e8f2; border-radius: 10px; padding: 12px 14px; }
+[data-testid="stMetricLabel"] p { font-size: 0.8rem; color: #5b6b82; }
+[data-testid="stAlert"] { border-radius: 10px; }
+[data-testid="stExpander"] details { border-radius: 10px; }
+[data-testid="stDataFrame"] { border: 1px solid #e1e8f2; border-radius: 10px; }
+.stButton > button[kind="primary"], .stDownloadButton > button { border-radius: 8px; }
+.block-container { padding-top: 2rem; }
+footer { visibility: hidden; }
+.rds-banner { border-radius: 10px; padding: 12px 16px; margin: 0 0 14px; border: 1px solid; line-height: 1.5; }
+.rds-b-red { background: #fdecec; border-color: #f3b4b4; color: #8c1d1d; }
+.rds-b-amber { background: #fff4de; border-color: #f0cf8a; color: #6d4a06; }
+.rds-b-green { background: #e7f6ec; border-color: #a9d9b9; color: #14532d; }
+.rds-b-neutral { background: #eef2f8; border-color: #cfd8e6; color: #3b4a62; }
+.rds-table { width: 100%; border-collapse: collapse; font-size: 0.88rem; }
+.rds-table th { background: #0f1b2d; color: #e6edf8; font-weight: 600; text-align: left; padding: 10px 12px; font-size: 0.78rem; letter-spacing: 0.02em; }
+.rds-table td { padding: 8px 12px; border-top: 1px solid #e1e8f2; vertical-align: top; }
+.rds-pill { display: inline-block; padding: 2px 10px; border-radius: 999px; font-size: 0.78rem; font-weight: 600; white-space: nowrap; }
+.rds-p-red { background: #fdecec; color: #8c1d1d; }
+.rds-p-amber { background: #fff4de; color: #6d4a06; }
+.rds-p-green { background: #e7f6ec; color: #14532d; }
+.rds-p-grey { background: #eef2f8; color: #3b4a62; }
+.rds-p-blue { background: #e6f1fb; color: #0c447c; }
+</style>
+"""
+
+
+class Raw(str):
+    """Text that is already safe HTML (made by pill())."""
+
+
+def pill(text, kind):
+    return Raw(f'<span class="rds-pill rds-p-{kind}">{esc(str(text))}</span>')
+
+
+def level_pill(level):
+    return {"high": pill("Threat", "red"), "medium": pill("Suspicious", "amber")}.get(level, pill("Safe", "green"))
+
+
+def review_pill(label):
+    return {"false_alarm": pill("False alarm", "blue"), "confirmed": pill("Confirmed", "red")}.get(
+        label, pill("Not reviewed", "grey"))
+
+
+ACTION_TEXT = {"terminate_process": ("Stopped program", "red"), "quarantine_file": ("Moved to quarantine", "amber"),
+               "restore_file": ("Restored file", "green")}
+LEVEL_WORDS = {"Threat": "red", "Suspicious": "amber", "Safe": "green"}
+
+
+def frame_table(frame):
+    """Show a pandas table in the same professional style (pills for Action and Result-type columns)."""
+    headers = list(frame.columns)
+    rows = []
+    for record in frame.itertuples(index=False):
+        cells = []
+        for header, value in zip(headers, record):
+            if value is None or (isinstance(value, float) and value != value):
+                value = ""
+            elif isinstance(value, float) and value.is_integer():
+                value = int(value)
+            if header == "Action" and str(value) in ACTION_TEXT:
+                text, kind = ACTION_TEXT[str(value)]
+                cells.append(pill(text, kind))
+            elif header in ("Result", "How serious") and str(value) in LEVEL_WORDS:
+                cells.append(pill(value, LEVEL_WORDS[str(value)]))
+            else:
+                cells.append(value)
+        rows.append(cells)
+    html_table(headers, rows)
+
+
+def banner(kind, title, text=""):
+    """kind: red, amber, green or neutral."""
+    st.markdown(f'<div class="rds-banner rds-b-{kind}"><b>{esc(str(title))}</b> {esc(str(text))}</div>',
+                unsafe_allow_html=True)
+
+
+def html_table(headers, rows):
+    """rows: lists of cells; a plain value is escaped, a Raw value (a pill) is used as it is."""
+    head = "".join(f"<th>{esc(str(h))}</th>" for h in headers)
+    body = "".join('<tr class="rds-row">' + "".join(
+        f"<td>{c if isinstance(c, Raw) else esc('' if c is None else str(c))}</td>" for c in row) + "</tr>"
+        for row in rows)
+    st.markdown(f'<div class="rds-wrap"><table class="rds-table"><thead><tr>{head}</tr></thead>'
+                f'<tbody>{body}</tbody></table></div>', unsafe_allow_html=True)
+
+
+def icon_css(icon_names):
+    """CSS that puts one line icon in front of each sidebar menu button (keys nav_0, nav_1, ...)."""
+    rules = []
+    for number, name in enumerate(icon_names):
+        svg = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#c9d4e5" '
+               'stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' + ICON_PATHS[name] + "</svg>")
+        rules.append('[data-testid="stSidebar"] [class*="st-key-nav_%d"] button::before '
+                     '{ background-image: url("data:image/svg+xml,%s"); }' % (number, quote(svg)))
+    return "<style>" + " ".join(rules) + "</style>"
+
+
+def apply_theme():
+    st.markdown(CSS, unsafe_allow_html=True)
+
+
+def sidebar_nav(sections, icon_names, hints=None, state_key="section"):
+    """The sidebar menu: one button per section. Returns the name of the chosen section."""
+    if state_key not in st.session_state or st.session_state[state_key] not in sections:
+        st.session_state[state_key] = sections[0]
+
+    def choose(name):
+        st.session_state[state_key] = name
+
+    st.markdown(icon_css(icon_names), unsafe_allow_html=True)
+    for number, name in enumerate(sections):
+        st.button(name, key=f"nav_{number}", on_click=choose, args=(name,), use_container_width=True,
+                  type="primary" if st.session_state[state_key] == name else "secondary")
+    chosen = st.session_state[state_key]
+    if hints:
+        st.caption(hints[chosen])
+    return chosen
+
 
 URL_NAME = "RDS_CLOUD_URL"
 READ_KEY_NAME = "RDS_CLOUD_READ_KEY"
@@ -32,8 +195,6 @@ MAX_INCIDENTS = 300
 MAX_WRONG, LOCK_SECONDS = 5, 60
 
 SECTIONS = ["Overview", "Incidents", "Incident details", "Reports", "Help and glossary"]
-SECTION_ICONS = {"Overview": "🏠", "Incidents": "📋", "Incident details": "🔍",
-                 "Reports": "📄", "Help and glossary": "❓"}
 SECTION_HINTS = {
     "Overview": "Is anything wrong right now? The newest alert in plain words.",
     "Incidents": "The full list of everything the system found.",
@@ -161,7 +322,7 @@ def require_login():
         return
     if st.session_state.get("authenticated"):
         return
-    st.title("🔒 Sign in")
+    st.title("Sign in")
     st.caption("This dashboard is password protected.")
     entered = st.text_input("Password", type="password", key="login_password")
     if st.button("Sign in", key="login_button"):
@@ -249,8 +410,8 @@ def plain_level(incident):
 
 
 def serious(incident):
-    return {"high": "🔴 Threat", "medium": "🟠 Suspicious"}.get(
-        incident.get("risk_level"), "🟢 " + str(incident.get("result") or "Safe"))
+    return {"high": "Threat", "medium": "Suspicious"}.get(
+        incident.get("risk_level"), "" + str(incident.get("result") or "Safe"))
 
 
 def what_the_system_did(incident):
@@ -293,16 +454,16 @@ def status_banner(incidents, any_agent_online):
     """The first thing a visitor sees: does anything need attention?"""
     if not incidents:
         if any_agent_online:
-            st.success("🟢 Protected: the agent is running and has reported no incidents.")
+            banner("green", "Protected.", "The agent is running and has reported no incidents.")
         return
     latest = incidents[0]
     when = latest.get("happened_at", "")
     if latest.get("risk_level") == "high":
-        st.error(f"🔴 Threat detected ({when}). {sentence(latest)}")
+        banner("red", f"Threat detected ({when}).", sentence(latest))
     elif latest.get("risk_level") == "medium":
-        st.warning(f"🟠 Warning ({when}). {sentence(latest)}")
+        banner("amber", f"Warning ({when}).", sentence(latest))
     else:
-        st.success(f"🟢 The latest result is safe ({when}).")
+        banner("green", f"The latest result is safe ({when}).")
 
 
 def draw_reasons(reasons):
@@ -461,9 +622,9 @@ def show_overview(incidents, agents, ages):
     for agent, age in zip(agents, ages):
         name = agent.get("agent_id", "?")
         if age is not None and age <= ONLINE_SECONDS:
-            st.success(f"🟢 Agent '{name}' is ONLINE (last seen {ago(age)})")
+            st.success(f"Agent '{name}' is ONLINE (last seen {ago(age)})")
         else:
-            st.warning(f"⚪ Agent '{name}' is OFFLINE (last seen {ago(age) if age is not None else 'unknown'})")
+            st.warning(f"Agent '{name}' is OFFLINE (last seen {ago(age) if age is not None else 'unknown'})")
         st.caption(f"Protection: {'ON' if agent.get('protection_on') else 'OFF'}  |  checks done (1 second each): "
                    f"{agent.get('windows_analysed', 0)}  |  last result: {agent.get('last_result', '-')}  |  "
                    f"automatic actions: {agent.get('automatic_actions', 0)}  |  {agent.get('software', '')}")
@@ -502,20 +663,20 @@ def show_incidents(incidents):
     if not incidents:
         st.info("No incidents have been uploaded yet.")
         return
-    st.write("Each row is one incident that the system found. 🔴 Threat: the system acted. "
-             "🟠 Suspicious: a warning only. To see why an incident was flagged, open **Incident details** "
+    st.write("Each row is one incident that the system found. Threat: the system acted. "
+             "Suspicious: a warning only. To see why an incident was flagged, open **Incident details** "
              "in the sidebar.")
     only_threats = st.checkbox("Show serious threats only", key="only_threats")
     shown = [r for r in incidents if r.get("risk_level") == "high"] if only_threats else incidents
     if not shown:
         st.write("No incidents match the filter.")
         return
-    st.dataframe(pd.DataFrame([{
-        "When": r.get("happened_at"), "Computer": r.get("agent_id"), "How serious": serious(r),
-        "How sure": percent(r.get("confidence")), "File changes": r.get("events_in_window"),
-        "What the system did": what_the_system_did(r),
-        "Checked by a person?": REVIEW_TEXT.get(r.get("review"), "Not reviewed"),
-    } for r in shown]), hide_index=True)
+    html_table(
+        ["When", "Computer", "How serious", "How sure", "File changes", "What the system did",
+         "Checked by a person?"],
+        [[r.get("happened_at"), r.get("agent_id"), level_pill(r.get("risk_level")),
+          percent(r.get("confidence")), r.get("events_in_window"), what_the_system_did(r),
+          review_pill(r.get("review") if r.get("review") else None)] for r in shown])
     st.caption("To download these as a PDF or CSV file, open **Reports** in the sidebar.")
 
 
@@ -548,17 +709,17 @@ def show_details(incidents):
     st.markdown("**What the system did** (file names only)")
     actions = incident.get("actions") or []
     if actions:
-        st.dataframe(pd.DataFrame(actions).rename(columns={
+        frame_table(pd.DataFrame(actions).rename(columns={
             "time": "Time", "action": "Action", "pid": "Process ID", "result": "Result",
-            "file": "File", "moved_to": "Moved to"}), hide_index=True)
+            "file": "File", "moved_to": "Moved to"}))
     else:
         st.write("No automatic action was recorded for this incident.")
 
     features = incident.get("features") or {}
     if features:
         st.markdown("**The 11 measurements behind the decision** (the numbers the model looked at)")
-        st.dataframe(pd.DataFrame([{"Measurement": FEATURE_TEXT.get(k, k), "Value": round(float(v), 4)}
-                                   for k, v in features.items()]), hide_index=True)
+        frame_table(pd.DataFrame([{"Measurement": FEATURE_TEXT.get(k, k), "Value": round(float(v), 4)}
+                                   for k, v in features.items()]))
 
 
 def show_reports(incidents):
@@ -598,10 +759,10 @@ def show_reports(incidents):
             st.warning("PDF reports are not available on this server (the 'reportlab' package is missing). "
                        "Please choose CSV instead.")
             return
-        st.download_button("⬇ Download PDF report", data=data, file_name=f"incident_report_{stamp}.pdf",
+        st.download_button("Download PDF report", data=data, file_name=f"incident_report_{stamp}.pdf",
                            mime="application/pdf", key="download_report")
     else:
-        st.download_button("⬇ Download CSV report", data=csv_bytes(selected, parts),
+        st.download_button("Download CSV report", data=csv_bytes(selected, parts),
                            file_name=f"incident_report_{stamp}.csv", mime="text/csv", key="download_report")
 
 
@@ -625,16 +786,15 @@ def show_help():
 
 
 # ------------------------------------------------------------------ the page
+apply_theme()      # the look; delete this line to switch it off
 require_login()
-st.title("🛡️ Ransomware Detection System: online dashboard")
+st.title("Ransomware Detection System: online dashboard")
 st.caption("Read-only view. Detection, explanation and quarantine run on the protected computer (the agent), "
            "which sends its results here. Scores were measured on simulated activity, not on real ransomware.")
 
 with st.sidebar:
-    st.markdown("### 🛡️ Menu")
-    section = st.radio("Go to", SECTIONS, key="section",
-                       format_func=lambda s: f"{SECTION_ICONS[s]}  {s}")
-    st.caption(SECTION_HINTS[section])
+    st.markdown("### Menu")
+    section = sidebar_nav(SECTIONS, ["home", "list", "search", "file", "help"], SECTION_HINTS)
     st.divider()
     st.caption(f"The page updates itself every {REFRESH_SECONDS} seconds.")
     sign_out_button()
